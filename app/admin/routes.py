@@ -817,6 +817,17 @@ def update_assessment(assessment_id):
     if assessment is None:
         return error_response("Không tìm thấy đề thi.", status=404)
     try:
+        if "duration_minutes" in body and int(body["duration_minutes"]) != assessment.duration_minutes:
+            # Live attempts derive their deadline from the assessment duration (US-15.AC1).
+            Attempt = get_model("Attempt")
+            open_id = db.session.scalar(select(Attempt.id).where(
+                Attempt.assessment_id == assessment.id,
+                Attempt.status == "in_progress",
+            ).limit(1))
+            if open_id is not None:
+                return error_response(
+                    "Không thể đổi thời lượng khi có học viên đang làm bài.", status=409
+                )
         if "title" in body:
             assessment.title = _required_text(body, "title", 300)
         if "description" in body:
