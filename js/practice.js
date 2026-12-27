@@ -184,12 +184,7 @@
           target_count: targetCount,
         }),
       });
-      const d = res.data;
-      activeAttemptId = d.attempt_id;
-      liveScoreEl.textContent = "Đúng: 0 câu";
-      setupCard.classList.add("hidden");
-      sessionCard.classList.remove("hidden");
-      renderQuestion(d.question, d.question_number, d.target_count, d.current_level, d.level_tier, d.fallback_used);
+      showSession(res.data);
     } catch (err) {
       setupMsg.textContent = err.message;
       startBtn.disabled = false;
@@ -277,5 +272,17 @@
   lessonSel?.addEventListener("change", () => refreshProfile(false));
   topicSel?.addEventListener("change", () => refreshProfile(false));
 
-  loadSubjects();
+  function showSession(d) {
+    activeAttemptId = d.attempt_id;
+    targetCount = d.target_count;
+    liveScoreEl.textContent = d.question_number > 1
+      ? `Đúng: ${d.correct_answers} / ${d.question_number - 1} câu`
+      : "Đúng: 0 câu";
+    setupCard.classList.add("hidden");
+    sessionCard.classList.remove("hidden");
+    renderQuestion(d.question, d.question_number, targetCount, d.current_level, d.level_tier, d.fallback_used);
+  }
+
+  if (cfg.resume) showSession(cfg.resume);
+  else loadSubjects();
 })();

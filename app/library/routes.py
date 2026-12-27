@@ -10,6 +10,7 @@ from app.common.adaptive import (
     estimate_user_level,
     get_assessment_links_batch,
     get_or_create_adaptive_assessment,
+    is_usable_question,
     level_tier_label,
     select_next_adaptive_question,
     update_adaptive_level,
@@ -197,8 +198,45 @@ def history_page():
 @library_bp.get("/practice")
 @login_required
 def practice_page():
+    resume = None
+    if "resume" in request.args:
+        aid = request.args.get("resume", type=int)
+        attempt = db.session.get(get_model("Attempt"), aid) if aid else None
+        if not attempt or attempt.user_id != g.current_user.id:
+            return error_response("Không tìm thấy phiên luyện tập.", status=404)
+        assessment = db.session.get(get_model("Assessment"), attempt.assessment_id)
+        if not assessment or assessment.description != ADAPTIVE_MARKER:
+            return error_response("Không tìm thấy phiên luyện tập.", status=404)
+        deadline = _attempt_deadline(attempt, assessment)
+        if attempt.status == "in_progress" and utcnow() >= deadline:
+            _grade_and_finalize_attempt(attempt, assessment, now=deadline)
+        if attempt.status != "in_progress":
+            return redirect(url_for("library.quiz_results", attempt_id=aid)
+                            if attempt.status == "completed" else url_for("library.practice_page"))
+        Answer = get_model("AttemptAnswer")
+        pending = db.session.scalar(select(Answer).where(
+            Answer.attempt_id == aid, Answer.is_correct.is_(None)
+        ).order_by(Answer.id.desc()))
+        question = db.session.get(get_model("Question"), pending.question_id) if pending else None
+        if not assessment.subject.is_active or not question or not question.is_active or not is_usable_question(question):
+            return error_response("Câu hỏi không còn khả dụng.", status=409)
+        meta = session.get(f"adaptive_{aid}")
+        # Match the answer handler's defaults when the original cookie has expired.
+        if not meta:
+            level = estimate_user_level(g.current_user.id, assessment.subject_id)["level"]
+            meta = {"current_level": level, "target_count": 10}
+            session[f"adaptive_{aid}"] = meta
+        level = meta["current_level"]
+        resume = {
+            "attempt_id": aid, "question": _serialize_practice_question(question),
+            "question_number": attempt.total_questions, "correct_answers": attempt.correct_answers,
+            "target_count": meta["target_count"], "current_level": level,
+            "level_tier": level_tier_label(level),
+            "fallback_used": abs(float(question.difficulty) - level) > 1.5,
+        }
     return render_template(
         "practice.html",
+        resume=resume,
         user=g.current_user,
         initial_subject_id=request.args.get("subject_id", ""),
         initial_lesson_id=request.args.get("lesson_id", ""),
@@ -1333,7 +1371,12 @@ def list_my_attempts():
                     "duration_seconds": duration_seconds,
                     "remaining_seconds": remaining_seconds,
                     "results_url": url_for("library.quiz_results", attempt_id=att.id),
-                    "quiz_url": url_for("library.quiz_page", id=assess.id),
+                    "quiz_url": (url_for("library.practice_page", subject_id=subj.id, resume=att.id)
+                                 if assess.description == ADAPTIVE_MARKER
+                                 else url_for("library.quiz_page", id=assess.id)),
+                    "retake_url": (url_for("library.practice_page", subject_id=subj.id)
+                                   if assess.description == ADAPTIVE_MARKER
+                                   else url_for("library.quiz_page", id=assess.id, retake=1)),
                 }
             )
     except ValueError as exc:
