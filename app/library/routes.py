@@ -46,9 +46,32 @@ def _attempt_deadline(attempt, assessment):
     return _ensure_utc(attempt.start_time) + timedelta(minutes=assessment.duration_minutes)
 
 
+def _finalize_adaptive_attempt(attempt, now):
+    # The adaptive container has no fixed questions. Only graded answers count.
+    AttemptAnswer = get_model("AttemptAnswer")
+    db.session.execute(
+        delete(AttemptAnswer).where(
+            AttemptAnswer.attempt_id == attempt.id, AttemptAnswer.is_correct.is_(None)
+        )
+    )
+    graded = db.session.scalars(
+        select(AttemptAnswer).where(AttemptAnswer.attempt_id == attempt.id)
+    ).all()
+    attempt.total_questions = len(graded)
+    attempt.correct_answers = sum(1 for answer in graded if answer.is_correct)
+    attempt.score = round(100 * attempt.correct_answers / len(graded), 1) if graded else None
+    attempt.status = "completed" if graded else "abandoned"
+    attempt.submit_time = max(_ensure_utc(now), _ensure_utc(attempt.start_time))
+    db.session.commit()
+    return attempt
+
+
 def _grade_and_finalize_attempt(attempt, assessment, answers_payload=None, now=None):
     if attempt.status == "completed":
         return attempt
+
+    if assessment.description == ADAPTIVE_MARKER:
+        return _finalize_adaptive_attempt(attempt, now or utcnow())
 
     AttemptAnswer = get_model("AttemptAnswer")
     aqs = _assessment_active_questions(assessment)
@@ -1141,7 +1164,6 @@ def finish_adaptive_practice(attempt_id):
     try:
         Attempt = get_model("Attempt")
         Assessment = get_model("Assessment")
-        AttemptAnswer = get_model("AttemptAnswer")
     except RuntimeError as exc:
         return error_response(str(exc), status=503)
 
@@ -1161,45 +1183,19 @@ def finish_adaptive_practice(attempt_id):
             }
         )
 
-    db.session.execute(
-        delete(AttemptAnswer).where(
-            AttemptAnswer.attempt_id == attempt.id, AttemptAnswer.is_correct.is_(None)
-        )
-    )
-    db.session.flush()
-
-    graded = db.session.scalars(
-        select(AttemptAnswer).where(AttemptAnswer.attempt_id == attempt.id)
-    ).all()
-    answered_count = len(graded)
-    correct_count = sum(1 for a in graded if a.is_correct)
-    now = utcnow()
-    start_utc = _ensure_utc(attempt.start_time)
-
-    if answered_count == 0:
-        attempt.total_questions = 0
-        attempt.correct_answers = 0
-        attempt.status = "abandoned"
-        attempt.submit_time = now if now >= start_utc else start_utc
-        db.session.commit()
+    _finalize_adaptive_attempt(attempt, utcnow())
+    if attempt.status == "abandoned":
         return success_response(
             {"abandoned": True, "redirect_url": url_for("library.practice_page")},
             "Đã hủy phiên luyện tập chưa có câu trả lời.",
         )
 
-    attempt.total_questions = answered_count
-    attempt.correct_answers = correct_count
-    attempt.score = round((correct_count / answered_count) * 100, 1)
-    attempt.status = "completed"
-    attempt.submit_time = now if now >= start_utc else start_utc
-    db.session.commit()
-
     return success_response(
         {
             "session_completed": True,
             "score": attempt.score,
-            "correct_answers": correct_count,
-            "total_questions": answered_count,
+            "correct_answers": attempt.correct_answers,
+            "total_questions": attempt.total_questions,
             "results_url": url_for("library.quiz_results", attempt_id=attempt.id),
         },
         "Đã hoàn thành phiên luyện tập thích ứng.",

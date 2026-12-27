@@ -587,3 +587,55 @@ def test_admin_analytics_metrics_distribution_hardest_items_and_rbac(client):
     assert hardest_topic["topic"] == "Grammar"
     assert hardest_topic["answer_count"] == 2
     assert hardest_topic["wrong_rate"] == 50.0
+
+
+@pytest.mark.parametrize("answer", ["correct", "wrong", "empty"])
+@pytest.mark.parametrize("finish", ["history", "manual", "batch"])
+def test_dr18_adaptive_finish(client, answer, finish):
+    from datetime import timedelta
+    from app.library.routes import finalize_all_expired_attempts
+
+    student = _create_user("dr18@example.test", "student")
+    subject = Subject(code="DR18", name="Math", is_active=True)
+    db.session.add(subject)
+    db.session.flush()
+    options = {}
+    for level in (5, 7):
+        q, right, wrong = _create_question_with_options(subject.id, level, "T", str(level))
+        options[q.id] = (right.id, wrong.id)
+    db.session.commit()
+    assert _login(client, student.email).status_code == 200
+    start = client.post("/api/practice/start", json={"subject_id": subject.id, "target_count": 2})
+    assert start.status_code == 201
+    data = start.get_json()["data"]
+    aid, qid = data["attempt_id"], data["question"]["id"]
+    if answer != "empty":
+        response = client.post(f"/api/practice/{aid}/answer", json={
+            "question_id": qid, "selected_option_id": options[qid][int(answer == "wrong")]})
+        assert response.status_code == 200
+        feedback = response.get_json()["data"]
+        assert feedback["is_correct"] == (answer == "correct")
+        assert not feedback["session_completed"]
+
+    attempt = db.session.get(Attempt, aid)
+    if finish == "manual":
+        assert client.post(f"/api/practice/{aid}/finish").status_code == 200
+    else:
+        # Simulate elapsed time in exam_test only.
+        attempt.start_time -= timedelta(minutes=61)
+        db.session.commit()
+        if finish == "history":
+            assert client.get("/api/attempts/summary").status_code == 200
+        else:
+            assert finalize_all_expired_attempts() == 1
+    db.session.refresh(attempt)
+    actual = (attempt.status, attempt.correct_answers, attempt.total_questions, attempt.score)
+    expected = {"correct": ("completed", 1, 1, 100.0),
+                "wrong": ("completed", 0, 1, 0.0),
+                "empty": ("abandoned", 0, 0, None)}[answer]
+    print(f"{finish}/{answer}: actual={actual}, expected={expected}")
+    assert actual == expected
+    assert db.session.query(AttemptAnswer).filter_by(attempt_id=aid).count() == expected[2]
+    if finish == "history":
+        row = client.get("/api/attempts").get_json()["data"][0]
+        assert (row["status"], row["correct_answers"], row["total_questions"], row["score"]) == expected
